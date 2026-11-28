@@ -128,7 +128,8 @@ Supported encodings:
 
 | Topic | Type |
 |---|---|
-| `~/odometry` | `nav_msgs/Odometry`: `map` → `base_frame`, finite-difference twist in the body frame |
+| `~/odometry` | `nav_msgs/Odometry`: `map` → `base_frame`, finite-difference twist in the body frame. Jumps when ORB-SLAM3 corrects its map (see [Map jumps](#map-jumps-and-odometry_continuous)) |
+| `~/odometry_continuous` | `nav_msgs/Odometry`: `continuous_frame` (`slam_odom`) → `base_frame`. Never jumps, drifts; for an EKF |
 | `~/pose` | `geometry_msgs/PoseStamped` |
 | `~/path` | `nav_msgs/Path` (published poses; not loop-closure corrected) |
 | `~/tracked_points` | `sensor_msgs/PointCloud2`: map points seen in the current frame |
@@ -136,7 +137,11 @@ Supported encodings:
 | `/diagnostics` | `diagnostic_msgs/DiagnosticArray` |
 | `/tf` | `map → odom` (`tf_mode: map_odom`, default) or `map → base_frame` (`map_base`) |
 
-All outputs are stamped with the image stamp.
+All outputs are stamped with the image stamp. Poses are only published while
+tracking is `OK` (or `OK_KLT`): nothing while ORB-SLAM3 is lost, and in inertial
+modes nothing before the IMU is initialized (`publish_before_imu_init`).
+`~/tracking_status` is published for every frame; its `pose_valid` says whether this
+frame had a pose, and `map_jumps` counts the jumps of the `map`-frame pose.
 
 **Services**:
 
@@ -145,12 +150,25 @@ All outputs are stamped with the image stamp.
 | `~/reset` | `std_srvs/Trigger` |
 | `~/reset_active_map` | `std_srvs/Trigger` |
 | `~/set_localization_mode` | `std_srvs/SetBool` |
-| `~/save_trajectory` | `pyorbslam3_ros_msgs/SaveTrajectory` (`tum` / `euroc` / `kitti`, optionally keyframes only) |
+| `~/save_trajectory` | `pyorbslam3_ros_msgs/SaveTrajectory` (`tum` / `euroc` / `kitti`, optionally keyframes only; `frame`: `sensor` or `base`) |
 
 ```bash
 ros2 service call /orbslam3/save_trajectory pyorbslam3_ros_msgs/srv/SaveTrajectory \
-  "{path: /tmp/traj.txt, format: tum}"
+  "{path: /tmp/traj.txt, format: tum, frame: base}"
 ```
+
+ORB-SLAM3's writers differ in whose pose they save and relative to what. With
+`frame: sensor` (or empty) the file is exactly what ORB-SLAM3 writes; `frame: base`
+re-expresses the same poses for `base_frame`:
+
+| Format | ORB-SLAM3 writes the pose of | relative to | With `frame: base`, `base_frame` relative to |
+|---|---|---|---|
+| `tum`, `kitti` | the camera (every mode) | the camera at the first keyframe | `base_frame` at the first keyframe |
+| `euroc` | the IMU body (inertial), else the camera; largest map only | that sensor at the first keyframe | `base_frame` at the first keyframe |
+| `tum`, `euroc` keyframes | as above | ORB-SLAM3's world | the `map` frame, like `~/odometry` |
+
+ORB-SLAM3 can't save plain `mono` as KITTI or as per-frame TUM; those requests are
+rejected.
 
 **Parameters**: every parameter with its default and a comment is in
 [`config/params/slam_node.example.yaml`](pyorbslam3_ros/config/params/slam_node.example.yaml).
@@ -161,6 +179,38 @@ ros2 service call /orbslam3/save_trajectory pyorbslam3_ros_msgs/srv/SaveTrajecto
 |---|---|
 | Inertial | ORB-SLAM3's world after IMU initialization: gravity-aligned (z up), metric, arbitrary yaw. Poses are held back until then (`publish_before_imu_init`), because ORB-SLAM3 rotates (and for mono, rescales) the map at that point. |
 | Non-inertial | The initial pose of `base_frame`, so the robot starts at the origin facing +x. It is only level if the robot started level. |
+
+### Map jumps and `~/odometry_continuous`
+
+ORB-SLAM3 moves its whole map when it learns something new, and the `map`-frame
+pose (`~/odometry`, `~/pose`, `map → odom`) jumps with it:
+- at IMU initialization and the inertial refinements about 5 and 15 s later, when
+  gravity, scale and biases are re-estimated (meters, when the first estimate was poor);
+- at loop closures and map merges;
+- after tracking loss, when a new map starts with a new origin.
+
+That follows REP-105 (`map` may jump) and is what a global pose source should do.
+It breaks anything that expects smooth odometry, such as an EKF fusing velocity or
+pose differences, or a controller.
+
+`~/odometry_continuous` chains the frame-to-frame motion instead. A step that departs
+from a constant-velocity prediction by more than `jump_translation_threshold` (0.1 m)
+or `jump_rotation_threshold` (0.05 rad), plus an allowance that grows with the time
+step, is a map jump; the prediction replaces it. So does the first step after frames
+without a pose (tracking loss). Gaps up to `twist_max_dt` are bridged at the last
+velocity; longer gaps assume no motion, since the camera saw nothing. Corrections
+below the thresholds pass through. The output is continuous and drifts like any
+odometry; it starts out equal to the `map` pose, and `continuous_frame` isn't
+published on TF. Whatever the robot does while tracking is lost is missing from it:
+fuse it with an IMU (and wheel odometry, GNSS) to cover such gaps.
+
+The twist of both `~/odometry` and `~/odometry_continuous` comes from this continuous
+track, so it has no spikes at map jumps. At a jump, and after a gap, the twist is
+marked unknown (covariance −1).
+
+In an EKF such as `robot_localization`, `~/odometry_continuous` is the source of
+relative motion and `~/odometry` (or GNSS) the absolute one; set `publish_tf: false`
+when the EKF owns the TF tree. That integration hasn't been tested yet.
 
 ## Results
 
@@ -208,7 +258,11 @@ The test is `pyorbslam3_ros/test/test_dataset_acceptance.py`. Run it with
 - `~/path` is the history of published poses. It is not corrected after loop
   closures, because the bindings don't expose keyframe poses yet.
 - After tracking loss, ORB-SLAM3 starts a new map with a new origin. The path is
-  cleared, and poses are not continuous across maps.
+  cleared, and `map`-frame poses are not continuous across maps;
+  `~/odometry_continuous` is, but it can't know the motion during the loss.
+- In `stereo_imu` and `rgbd_imu`, a new map needs the IMU to initialize again, which
+  needs a sharp change in acceleration ("not enough acceleration"). A robot driving
+  smoothly may get no poses until it brakes, turns sharply or bumps.
 - Plain monocular has no metric scale and drifts in scale.
 - Bags replayed with `--loop` are not supported. Time going backwards requires
   `~/reset`.

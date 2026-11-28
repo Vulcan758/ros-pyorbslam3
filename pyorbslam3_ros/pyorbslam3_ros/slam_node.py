@@ -9,12 +9,15 @@ remapped at launch:
 
 Outputs (~/odometry, ~/pose, ~/path, ~/tracked_points, ~/tracking_status, TF)
 are expressed for `base_frame` in `map_frame` following REP-105; the README's
-Frames section describes the map frame per mode.
+Frames section describes the map frame per mode. The map-frame pose jumps when
+ORB-SLAM3 corrects its map; ~/odometry_continuous chains the frame-to-frame motion
+instead and never jumps (see continuity.py).
 """
 
 import importlib.metadata
 import os
 import signal
+import tempfile
 import threading
 import time
 from typing import Optional
@@ -39,7 +42,8 @@ from sensor_msgs.msg import Image, Imu, PointCloud2, PointField
 from std_srvs.srv import SetBool, Trigger
 from tf2_ros import Buffer, TransformBroadcaster, TransformException, TransformListener
 
-from . import frames
+from . import frames, trajectory
+from .continuity import ContinuousTrack
 from .image_conversion import to_depth, to_gray, UnsupportedEncoding
 from .imu_buffer import ImuBuffer
 from .sensor_mode import parse_sensor, SensorMode
@@ -64,12 +68,20 @@ class StartupError(RuntimeError):
     pass
 
 
-def validate_save_request(fmt: str, keyframes_only: bool, sensor: str) -> Optional[str]:
+TRAJECTORY_FRAMES = ('sensor', 'base')
+
+
+def validate_save_request(fmt: str, keyframes_only: bool, sensor: str,
+                          frame: str = 'sensor') -> Optional[str]:
     """Reason a trajectory save request must be rejected, or None."""
     if fmt not in TRAJECTORY_FORMATS:
         return f"format must be one of {', '.join(TRAJECTORY_FORMATS)}; got {fmt!r}"
+    if frame not in TRAJECTORY_FRAMES:
+        return f"frame must be one of {', '.join(TRAJECTORY_FRAMES)}; got {frame!r}"
     if fmt == 'kitti' and sensor == 'mono':
         return 'ORB-SLAM3 cannot save KITTI format for the monocular sensor'
+    if fmt == 'tum' and sensor == 'mono' and not keyframes_only:
+        return 'ORB-SLAM3 can only save TUM keyframes (keyframes_only) for the monocular sensor'
     if fmt == 'kitti' and keyframes_only:
         return 'keyframes_only is not available for KITTI format'
     return None
@@ -103,14 +115,20 @@ class SlamNode(Node):
         self.twist_cov = self._covariance(p('twist_covariance_diagonal'),
                                           'twist_covariance_diagonal')
         self.twist_max_dt = p('twist_max_dt')
+        self.continuous_frame = p('continuous_frame')
+        self.track = ContinuousTrack(p('jump_translation_threshold'),
+                                     p('jump_rotation_threshold'), self.twist_max_dt)
         self.shutdown_traj_path = p('shutdown_trajectory_path')
         self.shutdown_traj_format = p('shutdown_trajectory_format')
+        self.shutdown_traj_frame = p('shutdown_trajectory_frame')
         if self.shutdown_traj_path:
-            err = self._validate_save_request(self.shutdown_traj_format, False)
+            err = self._validate_save_request(self.shutdown_traj_format, False,
+                                              self.shutdown_traj_frame)
             if err:
                 raise StartupError(f'shutdown_trajectory_*: {err}')
 
         settings_file = self._resolve_settings(p('settings_file'))
+        self.T_body_cam: Optional[np.ndarray] = None    # IMU.T_b_c1, for "base" trajectories
         self._depth_factor = self._run_settings_checks(settings_file)
         vocab = p('vocabulary_file') or self._default_vocabulary()
 
@@ -126,7 +144,7 @@ class SlamNode(Node):
         self.imu_init_seen = False
         self.localization_mode = False
         self.T_cam_base: Optional[np.ndarray] = None
-        self.prev_pose = None          # (t, T_map_base)
+        self.map_jumps = 0
         self.path_msg = Path()
         self.path_msg.header.frame_id = self.map_frame
         self._path_last_pub = 0.0
@@ -154,6 +172,7 @@ class SlamNode(Node):
 
         # -- outputs --------------------------------------------------------
         self.odom_pub = self.create_publisher(Odometry, '~/odometry', 10)
+        self.odom_cont_pub = self.create_publisher(Odometry, '~/odometry_continuous', 10)
         self.pose_pub = self.create_publisher(PoseStamped, '~/pose', 10)
         self.path_pub = self.create_publisher(Path, '~/path', 1) if self.publish_path else None
         self.points_pub = (self.create_publisher(PointCloud2, '~/tracked_points', 2)
@@ -248,9 +267,13 @@ class SlamNode(Node):
         d('pose_covariance_diagonal', [1e-4] * 6)
         d('twist_covariance_diagonal', [1e-2] * 6)
         d('twist_max_dt', 0.5)
+        d('continuous_frame', 'slam_odom')
+        d('jump_translation_threshold', 0.1)
+        d('jump_rotation_threshold', 0.05)
         d('status_log_period', 5.0)
         d('shutdown_trajectory_path', '')
         d('shutdown_trajectory_format', 'euroc')
+        d('shutdown_trajectory_frame', 'sensor')
 
     def _param(self, name):
         return self.get_parameter(name).value
@@ -302,6 +325,9 @@ class SlamNode(Node):
                 self.get_logger().warn(f'settings: {issue.message}')
         if errors:
             raise StartupError('settings: ' + ' | '.join(errors))
+        T_key = next((k for k in ('IMU.T_b_c1', 'Tbc') if k in settings), None)
+        if T_key is not None and np.shape(settings[T_key]) == (4, 4):
+            self.T_body_cam = np.asarray(settings[T_key], dtype=np.float64)
         return depth_map_factor(settings)
 
     def _default_vocabulary(self) -> str:
@@ -426,6 +452,7 @@ class SlamNode(Node):
                                        'are not continuous with the previous map, path cleared')
                 self._clear_path()
                 self.imu_init_seen = False
+                self.track.mark_break()
         if self.slam.map_changed():
             self.get_logger().info('big map change (loop closure / map merge); ~/path history '
                                    'is not corrected')
@@ -434,23 +461,32 @@ class SlamNode(Node):
         if self.mode.inertial and imu_ready and not self.imu_init_seen:
             self.imu_init_seen = True
             self.get_logger().info('IMU initialized: map is gravity-aligned and metric')
+            self.track.mark_break()
             if self.publish_before_imu_init:
                 self.get_logger().info('map was rotated/rescaled at IMU init; path cleared')
                 self._clear_path()
 
-        self._publish_status(result, t_ns, imu_ready)
-
-        if not result.pose_valid:
-            return
-        if self.mode.inertial and not imu_ready and not self.publish_before_imu_init:
-            return
-        T_cam_base = self._camera_extrinsic(header_frame)
+        # Only OK frames carry a pose: in RECENTLY_LOST, pyorbslam3 still reports
+        # pose_valid but the visual-only modes return the identity placeholder.
+        publish = (result.pose_valid and state_name in _OK_STATES
+                   and not (self.mode.inertial and not imu_ready
+                            and not self.publish_before_imu_init))
+        T_cam_base = self._camera_extrinsic(header_frame) if publish else None
         if T_cam_base is None:
+            self.track.mark_break()
+            self._publish_status(result, t_ns, imu_ready, False)
             return
         T_wc = np.asarray(result.pose_wc, dtype=np.float64)
         T_map_world = np.eye(4) if self.mode.inertial else frames.inverse(T_cam_base)
         T_map_base = T_map_world @ T_wc @ T_cam_base
-        self._publish_pose(T_map_base, t, t_ns)
+        step = self.track.update(t, T_map_base)
+        if step.jump is not None:
+            self.map_jumps += 1
+            self.get_logger().info(
+                f'map pose jumped {step.jump[0]:.2f} m / {np.degrees(step.jump[1]):.1f} deg; '
+                '~/odometry_continuous bridged it', throttle_duration_sec=1.0)
+        self._publish_status(result, t_ns, imu_ready, True)
+        self._publish_pose(T_map_base, step, t_ns)
         if self.points_pub is not None and self.frames_total % self.points_every_n == 0 \
                 and self.points_pub.get_subscription_count() > 0:
             self._publish_points(T_map_world, t_ns)
@@ -481,12 +517,12 @@ class SlamNode(Node):
         self.get_logger().info(f'camera extrinsic {self.base_frame} -> {cam} acquired')
         return self.T_cam_base
 
-    def _publish_status(self, result, t_ns: int, imu_ready: bool):
+    def _publish_status(self, result, t_ns: int, imu_ready: bool, published: bool):
         msg = TrackingStatus()
         msg.header.stamp = _ns_to_stamp(t_ns)
         msg.header.frame_id = self.map_frame
         msg.state = int(result.state)
-        msg.pose_valid = bool(result.pose_valid)
+        msg.pose_valid = published
         msg.imu_initialized = bool(imu_ready)
         msg.localization_mode = self.localization_mode
         msg.num_tracked_points = int(result.num_tracked_points)
@@ -494,9 +530,10 @@ class SlamNode(Node):
             msg.frames_total = self.frames_total
             msg.frames_ok = self.frames_ok
             msg.frames_skipped = self.frames_skipped
+        msg.map_jumps = self.map_jumps
         self.status_pub.publish(msg)
 
-    def _publish_pose(self, T_map_base: np.ndarray, t: float, t_ns: int):
+    def _publish_pose(self, T_map_base: np.ndarray, step, t_ns: int):
         stamp = _ns_to_stamp(t_ns)
 
         pose = PoseStamped()
@@ -510,16 +547,18 @@ class SlamNode(Node):
         odom.child_frame_id = self.base_frame
         odom.pose.pose = pose.pose
         odom.pose.covariance = self.pose_cov
-        if self.prev_pose is not None and 0.0 < t - self.prev_pose[0] <= self.twist_max_dt:
-            v, w = frames.body_twist(self.prev_pose[1], T_map_base, t - self.prev_pose[0])
-            tw = odom.twist.twist
-            tw.linear.x, tw.linear.y, tw.linear.z = (float(x) for x in v)
-            tw.angular.x, tw.angular.y, tw.angular.z = (float(x) for x in w)
-            odom.twist.covariance = self.twist_cov
-        else:
-            odom.twist.covariance = [-1.0 if i % 7 == 0 else 0.0 for i in range(36)]
+        # twist from the continuous track: frame-to-frame motion without the map jumps
+        self._fill_twist(odom, step.twist)
         self.odom_pub.publish(odom)
-        self.prev_pose = (t, T_map_base)
+
+        cont = Odometry()
+        cont.header.stamp = stamp
+        cont.header.frame_id = self.continuous_frame
+        cont.child_frame_id = self.base_frame
+        frames.fill_pose(cont.pose.pose, step.T_cont)
+        cont.pose.covariance = self.pose_cov
+        cont.twist = odom.twist
+        self.odom_cont_pub.publish(cont)
 
         if self.path_pub is not None:
             self.path_msg.poses.append(pose)
@@ -570,9 +609,19 @@ class SlamNode(Node):
         msg.data = pts.tobytes()
         self.points_pub.publish(msg)
 
+    def _fill_twist(self, odom, twist):
+        if twist is None:
+            # unknown (start, gap, or map jump): covariance -1 marks it unused
+            odom.twist.covariance = [-1.0 if i % 7 == 0 else 0.0 for i in range(36)]
+            return
+        v, w = twist
+        tw = odom.twist.twist
+        tw.linear.x, tw.linear.y, tw.linear.z = (float(x) for x in v)
+        tw.angular.x, tw.angular.y, tw.angular.z = (float(x) for x in w)
+        odom.twist.covariance = self.twist_cov
+
     def _clear_path(self):
         self.path_msg.poses = []
-        self.prev_pose = None
 
     # -- services --------------------------------------------------------------
 
@@ -580,6 +629,7 @@ class SlamNode(Node):
         self.t_prev = None
         self.imu.clear()
         self.imu_init_seen = False
+        self.track.mark_break()
         self._clear_path()
         if self.path_pub is not None:
             self.path_pub.publish(self.path_msg)
@@ -614,10 +664,13 @@ class SlamNode(Node):
         response.success, response.message = True, f'localization mode {state}'
         return response
 
-    def _validate_save_request(self, fmt: str, keyframes_only: bool) -> Optional[str]:
-        return validate_save_request(fmt, keyframes_only, self.mode.name)
+    def _validate_save_request(self, fmt: str, keyframes_only: bool,
+                               frame: str) -> Optional[str]:
+        return validate_save_request(fmt, keyframes_only, self.mode.name, frame)
 
-    def _save(self, path: str, fmt: str, keyframes_only: bool) -> str:
+    def _save(self, path: str, fmt: str, keyframes_only: bool, frame: str = 'sensor') -> str:
+        if frame == 'base':
+            return self._save_base(path, fmt, keyframes_only)
         fn = {
             ('tum', False): self.slam.save_trajectory_tum,
             ('tum', True): self.slam.save_keyframe_trajectory_tum,
@@ -628,9 +681,27 @@ class SlamNode(Node):
         fn(path)
         return path
 
+    def _save_base(self, path: str, fmt: str, keyframes_only: bool) -> str:
+        """Save with ORB-SLAM3's writer, then re-express it for base_frame (trajectory.py)."""
+        if self.T_cam_base is None:
+            raise RuntimeError('camera extrinsic not known yet (no pose published); '
+                               'cannot express the trajectory for base_frame')
+        T_left, T_right = trajectory.base_transforms(
+            fmt, keyframes_only, self.mode.inertial, self.T_cam_base, self.T_body_cam)
+        fd, raw = tempfile.mkstemp(prefix='.orbslam3_', suffix='.txt',
+                                   dir=os.path.dirname(path) or '.')
+        os.close(fd)
+        try:
+            self._save(raw, fmt, keyframes_only)
+            trajectory.transform_file(raw, path, fmt, T_left, T_right)
+        finally:
+            os.unlink(raw)
+        return path
+
     def _srv_save(self, request, response):
         fmt = request.format.strip().lower()
-        err = self._validate_save_request(fmt, request.keyframes_only)
+        frame = request.frame.strip().lower() or 'sensor'
+        err = self._validate_save_request(fmt, request.keyframes_only, frame)
         path = os.path.abspath(os.path.expanduser(request.path)) if request.path else ''
         if not err and not path:
             err = 'path is empty'
@@ -644,11 +715,11 @@ class SlamNode(Node):
                 response.success, response.message = False, 'no frames tracked yet'
                 return response
             try:
-                self._save(path, fmt, request.keyframes_only)
+                self._save(path, fmt, request.keyframes_only, frame)
             except Exception as e:
                 response.success, response.message = False, f'save failed: {e}'
                 return response
-        self.get_logger().info(f'trajectory saved ({fmt}) to {path}')
+        self.get_logger().info(f'trajectory saved ({fmt}, {frame} frame) to {path}')
         response.success, response.message = True, path
         return response
 
@@ -715,11 +786,11 @@ class SlamNode(Node):
                 self.slam.shutdown()
                 if self.shutdown_traj_path and self.frames_total > 0:
                     path = os.path.abspath(os.path.expanduser(self.shutdown_traj_path))
-                    fmt = self.shutdown_traj_format
-                    self._save(path, fmt, False)
+                    fmt, frame = self.shutdown_traj_format, self.shutdown_traj_frame
+                    self._save(path, fmt, False, frame)
                     if fmt != 'kitti':
-                        self._save(path + '.kf', fmt, True)
-                    self.get_logger().info(f'trajectory saved ({fmt}) to {path}')
+                        self._save(path + '.kf', fmt, True, frame)
+                    self.get_logger().info(f'trajectory saved ({fmt}, {frame} frame) to {path}')
             except Exception as e:
                 self.get_logger().error(f'shutdown/save failed: {e}')
 
@@ -742,6 +813,11 @@ def main(args=None):
         executor.spin()
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
+    except Exception:
+        # SIGINT can shut the context down while spin() builds its wait set, which
+        # raises RCLError ("context is not valid") instead of ExternalShutdownException
+        if rclpy.ok():
+            raise
     finally:
         # Ctrl-C under `ros2 launch` delivers SIGINT twice (terminal + launch);
         # don't let the second one abort the trajectory save

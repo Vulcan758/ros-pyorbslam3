@@ -2,6 +2,8 @@
 string path                   # relative paths resolve against the node's working directory
 string format                 # "tum" | "euroc" | "kitti"
 bool keyframes_only           # tum/euroc only
+string frame                  # "" or "sensor": as ORB-SLAM3 writes it (camera, or IMU body for
+                              # euroc in inertial modes); "base": base_frame (see README)
 ---
 bool success
 string message                # absolute path written, or the rejection reason

@@ -80,6 +80,17 @@ def rotvec_from_R(R: np.ndarray) -> np.ndarray:
     return axis / (2.0 * np.sin(angle)) * angle
 
 
+def R_from_rotvec(rv) -> np.ndarray:
+    """SO(3) exp map (Rodrigues): axis * angle -> rotation matrix."""
+    rv = np.asarray(rv, dtype=np.float64)
+    angle = np.linalg.norm(rv)
+    K = np.array([[0.0, -rv[2], rv[1]], [rv[2], 0.0, -rv[0]], [-rv[1], rv[0], 0.0]])
+    if angle < 1e-9:
+        return np.eye(3) + K
+    K /= angle
+    return np.eye(3) + np.sin(angle) * K + (1.0 - np.cos(angle)) * (K @ K)
+
+
 def body_twist(T_prev: np.ndarray, T_curr: np.ndarray, dt: float):
     """Finite-difference (linear, angular) velocity of the current frame, in that frame."""
     R_curr = T_curr[:3, :3]

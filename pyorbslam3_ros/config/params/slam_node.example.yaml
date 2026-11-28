@@ -34,8 +34,13 @@ orbslam3:
 
     pose_covariance_diagonal: [1.0e-4, 1.0e-4, 1.0e-4, 1.0e-4, 1.0e-4, 1.0e-4]
     twist_covariance_diagonal: [1.0e-2, 1.0e-2, 1.0e-2, 1.0e-2, 1.0e-2, 1.0e-2]
-    twist_max_dt: 0.5               # s, max gap for finite-difference twist
+    twist_max_dt: 0.5               # s, max gap for finite-difference twist (and for bridging
+                                    # ~/odometry_continuous across a jump at constant velocity)
+    continuous_frame: "slam_odom"   # frame_id of ~/odometry_continuous (not published on TF)
+    jump_translation_threshold: 0.1 # m, a step this far off a constant-velocity prediction
+    jump_rotation_threshold: 0.05   # rad   is a map jump (removed from ~/odometry_continuous)
 
     status_log_period: 5.0          # s, 0 disables
     shutdown_trajectory_path: ""    # save on shutdown if set
     shutdown_trajectory_format: "euroc"   # tum | euroc | kitti
+    shutdown_trajectory_frame: "sensor"   # sensor (as ORB-SLAM3 writes it) | base (base_frame)
