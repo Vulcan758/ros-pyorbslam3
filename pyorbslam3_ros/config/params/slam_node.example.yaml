@@ -20,6 +20,7 @@ orbslam3:
     image_time_offset: 0.0          # s, added to image stamps
     image_queue_size: 2             # small = drop stale frames when tracking is slow
     reliable_qos: false             # true: reliable image/IMU subscriptions (needs a reliable publisher)
+    reliable_image_qos: false       # true: reliable images only, IMU stays best effort (RealSense)
     sync_queue_size: 10
     sync_slop: 0.01                 # s, stereo / RGB-D pair matching
     imu_wait_timeout: 0.15          # s, wait for IMU to cover the frame time

@@ -206,10 +206,17 @@ class SlamNode(Node):
 
         # -- inputs ---------------------------------------------------------
         # best effort matches any live driver; reliable is needed when frames and IMU
-        # samples must not be dropped (dataset playback with a reliable publisher)
+        # samples must not be dropped (dataset playback with a reliable publisher).
+        # reliable_image_qos makes only the images reliable: drivers such as
+        # realsense2_camera publish images reliable but the IMU best effort, and a
+        # best-effort subscriber to large reliable images can lose most of one stream
+        # (measured: right IR at 6 Hz of 30 on one laptop), which starves stereo sync.
         reliability = (ReliabilityPolicy.RELIABLE if p('reliable_qos')
                        else qos_profile_sensor_data.reliability)
-        image_qos = QoSProfile(depth=max(1, p('image_queue_size')), reliability=reliability,
+        image_reliability = (ReliabilityPolicy.RELIABLE if p('reliable_image_qos')
+                             else reliability)
+        image_qos = QoSProfile(depth=max(1, p('image_queue_size')),
+                               reliability=image_reliability,
                                history=HistoryPolicy.KEEP_LAST)
         if self.mode.camera == 'mono':
             self.create_subscription(Image, 'image', self._mono_cb, image_qos, callback_group=g)
@@ -254,6 +261,7 @@ class SlamNode(Node):
         d('image_time_offset', 0.0)
         d('image_queue_size', 2)
         d('reliable_qos', False)
+        d('reliable_image_qos', False)
         d('sync_queue_size', 10)
         d('sync_slop', 0.01)
         d('imu_wait_timeout', 0.15)

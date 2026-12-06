@@ -38,6 +38,8 @@ ARGS = [
     ('tf_mode', 'map_base', 'map_base (handheld) | map_odom (robot with odometry)'),
     ('rviz', 'false', 'start RViz'),
     ('use_viewer', 'false', 'Pangolin viewer'),
+    ('reliable_images', 'true',
+     'reliable image subscriptions (the driver publishes images reliable, IMU best effort)'),
 ]
 
 PREFIX = '/camera/camera'
@@ -86,6 +88,8 @@ def _setup(context):
     overrides = {
         'base_frame': cfg['base_frame'],
         'tf_mode': cfg['tf_mode'],
+        # best effort can lose most of one IR stream on some machines; see slam_node
+        'reliable_image_qos': cfg['reliable_images'].lower() == 'true',
         # infra pair is hardware-synchronised; colour/depth alignment can drift a frame
         'sync_slop': 0.005 if mode.camera == 'stereo' else 0.035,
     }

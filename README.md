@@ -83,6 +83,18 @@ the settings SLAM needs:
   matching.
 - `align_depth` is on for RGB-D.
 
+The launch file subscribes to the images with reliable QoS
+(`reliable_images:=true`, node parameter `reliable_image_qos`) and to the IMU
+with best effort, matching what the driver publishes. Best effort is not enough
+for the images. Each 640×480 IR frame is 300 KB, and the driver publishes the
+left and right frames back to back. Fast DDS's shared-memory transport gives
+each reader a 512 KB segment by default, so the second frame often does not
+fit and a best-effort reader drops it. On USB 3 this left the right stream at
+2–6 Hz of 30, and stereo tracking ran at 2–15 fps. On USB 2 the frames arrive
+spaced out, which hid the problem. A reliable subscription gets every frame
+(retransmitted when the segment is full). A Fast DDS profile with a larger SHM
+`segment_size` also works, but every process has to load it.
+
 The apt driver (`ros-$ROS_DISTRO-realsense2-camera`) does not install
 librealsense's udev rules. Without them the IMU device is root-only, and the
 inertial modes get no IMU data. Install the rules once, then replug the camera:
