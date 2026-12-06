@@ -79,6 +79,20 @@ the settings SLAM needs:
   matching.
 - `align_depth` is on for RGB-D.
 
+The apt driver (`ros-$ROS_DISTRO-realsense2-camera`) does not install
+librealsense's udev rules. Without them the IMU device is root-only, and the
+inertial modes get no IMU data. Install the rules once, then replug the camera:
+
+```bash
+sudo curl -fsSL -o /etc/udev/rules.d/99-realsense-libusb.rules \
+  https://raw.githubusercontent.com/IntelRealSense/librealsense/v2.56.5/config/99-realsense-libusb.rules
+sudo udevadm control --reload-rules && sudo udevadm trigger
+```
+
+The bundled `d435i_*.yaml` files hold the factory calibration of one
+particular unit. For a different D435i, read its calibration with
+`rs-enumerate-devices -c` and update the files as their header describes.
+
 ZED 2i bags recorded before the driver applied its −80 ms image-time
 correction can be replayed with `use_sim_time:=true image_time_offset:=-0.08`
 and `ros2 bag play <bag> --clock`. A 90 s handheld ZED 2i bag replayed in real
@@ -87,6 +101,12 @@ after about 3 s, no resets) and 1607 of 1610 in `stereo`.
 
 Inertial modes need motion to initialize. Rotate and accelerate the camera
 for a few seconds after start; poses appear once the IMU is initialized.
+**Keep the camera moving (walking works best) for the first ~15–20 s after
+tracking starts.** Until ORB-SLAM3's second inertial refinement (`VIBA 2`) has
+run, it discards the map ("Not enough motion for initializing. Reseting...")
+whenever the camera moves less than 2 cm between keyframes. Waving the camera
+and then holding it still resets the map each time. Once that window has
+passed, pausing is fine.
 
 ## Your own camera
 
