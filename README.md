@@ -15,6 +15,10 @@ wheel ships it.
 
 ## Install
 
+On Ubuntu 22.04 or 24.04, `scripts/install.sh` does all of the steps below,
+plus the RealSense driver and udev rules (`bash scripts/install.sh --help` lists
+the options). It is safe to re-run. To do it by hand:
+
 ```bash
 # 1. pyorbslam3 (manylinux wheel, includes ORB-SLAM3)
 pip install 'pyorbslam3>=0.1.3'                              # Humble
