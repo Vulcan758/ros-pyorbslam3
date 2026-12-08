@@ -32,7 +32,7 @@ BASHRC=1
 SYSTEM=1
 UDEV_URL="https://raw.githubusercontent.com/IntelRealSense/librealsense/v2.56.5/config/99-realsense-libusb.rules"
 UDEV_FILE="/etc/udev/rules.d/99-realsense-libusb.rules"
-PYORBSLAM3_MIN="0.1.3"
+PYORBSLAM3_MIN="0.1.4"
 
 usage() { sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 

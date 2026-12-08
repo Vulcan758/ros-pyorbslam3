@@ -31,6 +31,7 @@ RUN echo "yaml file:///ws/src/ros-pyorbslam3/rosdep/pyorbslam3.yaml" \
         > /etc/ros/rosdep/sources.list.d/50-pyorbslam3.list \
     && apt-get update && rosdep update --rosdistro ${ROS_DISTRO} \
     && rosdep install --from-paths src --ignore-src -y --rosdistro ${ROS_DISTRO} \
+    && python3 -m pip install --no-cache-dir 'pyorbslam3>=0.1.4' \
     && rm -rf /var/lib/apt/lists/* \
     && python3 -c "import pyorbslam3; print(pyorbslam3.vocabulary_path())" \
     && chmod -R a+rX /opt/pyorbslam3

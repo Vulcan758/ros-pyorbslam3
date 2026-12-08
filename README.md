@@ -21,8 +21,8 @@ the options). It is safe to re-run. To do it by hand:
 
 ```bash
 # 1. pyorbslam3 (manylinux wheel, includes ORB-SLAM3)
-pip install 'pyorbslam3>=0.1.3'                              # Humble
-pip install --break-system-packages 'pyorbslam3>=0.1.3'      # Jazzy (externally managed system Python)
+pip install 'pyorbslam3>=0.1.4'                              # Humble
+pip install --break-system-packages 'pyorbslam3>=0.1.4'      # Jazzy (externally managed system Python)
 sudo apt install libgl1 libegl1 libopengl0 libsm6   # runtime libs, present on any desktop
 
 # 2. this repo
@@ -267,9 +267,15 @@ rejected.
 ORB-SLAM3 moves its whole map when it learns something new, and the `map`-frame
 pose (`~/odometry`, `~/pose`, `map → odom`) jumps with it:
 - at IMU initialization and the inertial refinements about 5 and 15 s later, when
-  gravity, scale and biases are re-estimated (meters, when the first estimate was poor);
+  gravity, scale and biases are re-estimated;
 - at loop closures and map merges;
 - after tracking loss, when a new map starts with a new origin.
+
+Before pyorbslam3 0.1.4, the inertial refinements and the global BA after a loop
+closure could also move the whole map rigidly, origin included, by metres (ORB-SLAM3
+fixes no keyframe in that optimization). 0.1.4 keeps the map's first keyframe at its
+position and heading, so map coordinates stay put; on a D435i the jump at the second
+refinement went from 1–4.5 m to none.
 
 That follows REP-105 (`map` may jump) and is what a global pose source should do.
 It breaks anything that expects smooth odometry, such as an EKF fusing velocity or
