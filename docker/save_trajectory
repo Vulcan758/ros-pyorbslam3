@@ -1,0 +1,59 @@
+#!/bin/bash
+# save_trajectory [-k] [-n NODE] [NAME]
+#
+# Ask the running SLAM node to write its trajectory as TUM files (poses of the base
+# frame, camera_link for the D435i launch):
+#   NAME_frames.tum      every tracked frame
+#   NAME_keyframes.tum   keyframes only
+# NAME defaults to trajectory_<date>_<time>; a relative NAME goes into $RESULTS_DIR
+# (/results, the results/ folder next to compose.yaml).
+#   -k        keyframes only (use this for mono modes)
+#   -n NODE   node name (default /orbslam3)
+set -euo pipefail
+# `docker compose exec` skips the entrypoint, so ROS may not be sourced yet
+if ! command -v ros2 >/dev/null || ! ros2 pkg prefix pyorbslam3_ros_msgs >/dev/null 2>&1; then
+    set +u
+    source "/opt/ros/${ROS_DISTRO:-jazzy}/setup.bash"
+    [ -f /ws/install/setup.bash ] && source /ws/install/setup.bash
+    set -u
+fi
+node=/orbslam3
+kinds=(frames keyframes)
+while getopts "kn:h" o; do
+    case "$o" in
+        k) kinds=(keyframes) ;;
+        n) node=$OPTARG ;;
+        *) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    esac
+done
+shift $((OPTIND - 1))
+name=${1:-trajectory_$(date +%Y%m%d_%H%M%S)}
+case "$name" in
+    /*) out=$name ;;
+    *) out=${RESULTS_DIR:-$PWD}/$name ;;
+esac
+mkdir -p "$(dirname "$out")"
+# `ros2 service call` waits forever for a missing service; look for it first
+found=0
+for _ in 1 2 3 4 5; do
+    services=$(ros2 service list 2>/dev/null || true)
+    if grep -qx "$node/save_trajectory" <<<"$services"; then found=1; break; fi
+    sleep 1
+done
+if [ $found -eq 0 ]; then
+    echo "no $node/save_trajectory service: is SLAM running (same ROS_DOMAIN_ID)?" >&2
+    exit 1
+fi
+status=0
+for kind in "${kinds[@]}"; do
+    kf=false; [ "$kind" = keyframes ] && kf=true
+    reply=$(timeout 60 ros2 service call "$node/save_trajectory" pyorbslam3_ros_msgs/srv/SaveTrajectory \
+        "{path: '${out}_${kind}.tum', format: tum, keyframes_only: $kf, frame: base}" 2>&1) || true
+    if grep -q "success=True" <<<"$reply"; then
+        echo "saved ${out}_${kind}.tum"
+    else
+        echo "FAILED ${kind}: $(grep -oE "message='[^']*'" <<<"$reply" || tail -1 <<<"$reply")" >&2
+        status=1
+    fi
+done
+exit $status

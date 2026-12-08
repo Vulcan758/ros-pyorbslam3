@@ -46,8 +46,52 @@ rosdep update
 The ORB vocabulary (`ORBvoc.txt`) downloads automatically on first start to
 `~/.cache/pyorbslam3`.
 
-A Docker image is also provided:
-`docker build -f docker/Dockerfile --build-arg ROS_DISTRO=jazzy -t ros-pyorbslam3:jazzy .`
+## Docker
+
+The image holds everything: ROS 2 Jazzy, this node, pyorbslam3 with the ORB
+vocabulary, the RealSense driver, RViz and rosbag2 with MCAP. It runs on any
+x86_64 Linux host with Docker, whatever ROS the host has (or none).
+
+One-time setup on each machine (needs sudo):
+
+```bash
+git clone https://github.com/Vulcan758/ros-pyorbslam3 && cd ros-pyorbslam3
+bash docker/setup-host.sh --install-docker --data ~/datasets   # folder with your bags
+docker compose pull shell     # or build it locally: docker compose build shell
+```
+
+`setup-host.sh` installs Docker if asked, installs the RealSense udev rules and
+writes `.env` (your user and group ids, `DATA_DIR`, `ROS_DOMAIN_ID`). Log out and
+back in once if it added you to the `docker` group.
+
+Then, from the repository folder:
+
+```bash
+docker compose up live                       # D435i plugged in: live SLAM + RViz
+SENSOR=rgbd_imu docker compose up live       # stereo_imu (default) | stereo | rgbd_imu | rgbd
+BAG=stereo/<bag folder> docker compose up bag     # replay a bag from DATA_DIR
+docker compose exec live save_trajectory myrun    # (or exec bag) -> results/myrun_frames.tum, _keyframes.tum
+docker compose run --rm shell                # shell with ROS and the workspace sourced
+```
+
+Stop with Ctrl+C. `docker compose --profile '*' down` removes the stopped containers
+(plain `docker compose down` skips services that have a profile, which all of these do).
+`docker compose up bag` with no `BAG` lists the bags it finds. SLAM keeps
+running after playback ends, so save the trajectory before stopping.
+`RVIZ=false` runs without a window (e.g. over SSH).
+
+- Containers run as you (`PUID`/`PGID` in `.env`), so files in `results/` are yours.
+- Host networking and IPC: nodes in the container and on the host talk to each
+  other, including over shared memory. Set the same `ROS_DOMAIN_ID` on both.
+- `live` is privileged with `/dev` mounted, so the camera is found again after it
+  resets or reconnects; it uses the host's udev permissions.
+- RViz uses the GPU through `/dev/dri` (Intel/AMD). With NVIDIA's driver it falls
+  back to software rendering.
+- Offline machines: `docker save ghcr.io/vulcan758/ros-pyorbslam3:jazzy | gzip > pyorbslam3.tar.gz`,
+  copy it over, `docker load < pyorbslam3.tar.gz`.
+- The image is built and pushed to GHCR by `.github/workflows/docker.yml` on every
+  push to `main` (tag `jazzy`). To use an image of another branch, run that workflow
+  on the branch and set `IMAGE=ghcr.io/vulcan758/ros-pyorbslam3:jazzy-<branch>`.
 
 ## Quick start: TUM-VI or EuRoC folder
 
@@ -70,6 +114,8 @@ TUM-VI at 5–7 fps, below the 20 fps the camera recorded.
 ```bash
 # RealSense D435i (realsense2_camera installed)
 ros2 launch pyorbslam3_ros d435i.launch.py sensor:=stereo_imu start_camera:=true rviz:=true
+# ...or replay a bag recorded from the driver (played with --clock once the node is ready)
+ros2 launch pyorbslam3_ros d435i.launch.py sensor:=stereo_imu bag:=/path/to/bag_folder rviz:=true
 
 # ZED 2i through the SDK-less driver from the orbulation package
 ros2 launch pyorbslam3_ros zed2i.launch.py sensor:=stereo_imu start_camera:=true

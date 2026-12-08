@@ -1,0 +1,88 @@
+# ros-pyorbslam3 in Docker. One-time setup: bash docker/setup-host.sh
+#
+#   docker compose up live                   D435i plugged in: live SLAM + RViz
+#   BAG=<folder> docker compose up bag       replay a bag from DATA_DIR
+#   docker compose exec live save_trajectory myrun     (or: exec bag ...) -> results/
+#   docker compose run --rm shell            a shell with everything sourced
+#   docker compose --profile '*' down        remove the containers (plain 'down' skips them)
+#
+# Settings come from the environment or .env (written by setup-host.sh):
+#   SENSOR=stereo_imu|stereo|rgbd_imu|rgbd   RVIZ=true|false   BAG_RATE=1.0
+#   DATA_DIR (bags, mounted read-only at /data)   RESULTS_DIR (mounted at /results)
+#   ROS_DOMAIN_ID   IMAGE   PUID/PGID   VIDEO_GID/RENDER_GID
+name: pyorbslam3
+
+services:
+  shell:
+    image: ${IMAGE:-ghcr.io/vulcan758/ros-pyorbslam3:jazzy}
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        ROS_DISTRO: jazzy
+    profiles: [shell]
+    # host networking and IPC so nodes on the host and in other containers see each
+    # other, including Fast DDS shared-memory transport
+    network_mode: host
+    ipc: host
+    # run as the host user so files in results/ belong to them
+    user: "${PUID:-1000}:${PGID:-1000}"
+    group_add: ["${VIDEO_GID:-44}", "${RENDER_GID:-992}"]   # GPU access for RViz
+    devices:
+      - /dev/dri:/dev/dri
+    environment:
+      DISPLAY: ${DISPLAY:-:0}
+      XAUTHORITY: /tmp/.Xauthority
+      QT_X11_NO_MITSHM: "1"
+      ROS_DOMAIN_ID: ${ROS_DOMAIN_ID:-0}
+      RESULTS_DIR: /results
+    volumes:
+      - /tmp/.X11-unix:/tmp/.X11-unix
+      - ${XAUTHORITY:-/dev/null}:/tmp/.Xauthority:ro
+      - ${DATA_DIR:-./data}:/data:ro
+      - ${RESULTS_DIR:-./results}:/results
+    working_dir: /results
+    stdin_open: true
+    tty: true
+    stop_signal: SIGINT
+    stop_grace_period: 20s
+    command: bash
+
+  live:
+    extends: shell
+    profiles: [live]
+    # the camera re-enumerates when it resets or reconnects; with /dev bound and
+    # privileged it is found again without restarting the container. Device files
+    # keep the host's permissions, so the host needs the RealSense udev rules.
+    privileged: true
+    volumes:
+      - /dev:/dev
+    environment:
+      SENSOR: ${SENSOR:-stereo_imu}
+      RVIZ: ${RVIZ:-true}
+    command:
+      - bash
+      - -c
+      - exec ros2 launch pyorbslam3_ros d435i.launch.py start_camera:=true sensor:=$$SENSOR rviz:=$$RVIZ
+
+  bag:
+    extends: shell
+    profiles: [bag]
+    environment:
+      SENSOR: ${SENSOR:-stereo_imu}
+      RVIZ: ${RVIZ:-true}
+      BAG: ${BAG:-}
+      BAG_RATE: ${BAG_RATE:-1.0}
+    command:
+      - bash
+      - -c
+      - |
+        if [ -z "$$BAG" ] || [ ! -f "/data/$$BAG/metadata.yaml" ]; then
+            echo "Set BAG to a bag folder inside DATA_DIR (${DATA_DIR:-./data}), e.g."
+            echo "  BAG=<folder> docker compose up bag"
+            echo "Bag folders found under /data:"
+            find /data -maxdepth 4 -name metadata.yaml -printf '  %h\n' 2>/dev/null | sed 's|/data/||'
+            exit 1
+        fi
+        exec ros2 launch pyorbslam3_ros d435i.launch.py sensor:=$$SENSOR rviz:=$$RVIZ \
+            bag:=/data/$$BAG bag_rate:=$$BAG_RATE

@@ -5,3 +5,8 @@ install/
 log/
 # design notes, kept local
 specs.md
+
+# docker compose (docker/setup-host.sh)
+.env
+data/
+results/

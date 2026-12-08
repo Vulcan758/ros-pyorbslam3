@@ -489,10 +489,12 @@ class SlamNode(Node):
         T_map_base = T_map_world @ T_wc @ T_cam_base
         step = self.track.update(t, T_map_base)
         if step.jump is not None:
+            # not throttled: ORB-SLAM3 often applies one correction over two consecutive
+            # frames, and a throttle would hide the second (often larger) step
             self.map_jumps += 1
             self.get_logger().info(
                 f'map pose jumped {step.jump[0]:.2f} m / {np.degrees(step.jump[1]):.1f} deg; '
-                '~/odometry_continuous bridged it', throttle_duration_sec=1.0)
+                '~/odometry_continuous bridged it')
         self._publish_status(result, t_ns, imu_ready, True)
         self._publish_pose(T_map_base, step, t_ns)
         if self.points_pub is not None and self.frames_total % self.points_every_n == 0 \

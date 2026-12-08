@@ -1,2 +1,6 @@
 .git
+.github
 **/__pycache__
+.env
+data
+results

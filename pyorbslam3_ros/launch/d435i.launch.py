@@ -1,6 +1,7 @@
 """ORB-SLAM3 on an Intel RealSense D435i.
 
     ros2 launch pyorbslam3_ros d435i.launch.py sensor:=stereo_imu start_camera:=true
+    ros2 launch pyorbslam3_ros d435i.launch.py sensor:=stereo_imu bag:=/path/to/bag_folder
 
 sensor:
   stereo_imu (default)  infra1 + infra2 + IMU, emitter off -- best for handheld
@@ -17,10 +18,15 @@ settings these modes require (they are why a stock rs_launch.py does not work):
 When running the driver yourself, use namespace/name camera/camera and the
 same settings. Poses are reported for camera_link, whose TF the driver
 publishes.
+
+With bag:=<folder> a bag recorded from the driver (topics under /camera/camera)
+is played instead, with --clock and use_sim_time, once the node is ready.
 """
 
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, OpaqueFunction
+from launch.actions import (DeclareLaunchArgument, ExecuteProcess, LogInfo, OpaqueFunction,
+                            RegisterEventHandler)
+from launch.event_handlers import OnProcessExit, OnProcessIO
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
@@ -40,6 +46,8 @@ ARGS = [
     ('use_viewer', 'false', 'Pangolin viewer'),
     ('reliable_images', 'true',
      'reliable image subscriptions (the driver publishes images reliable, IMU best effort)'),
+    ('bag', '', 'play this bag folder (recorded from the driver) instead of a live camera'),
+    ('bag_rate', '1.0', 'bag playback rate'),
 ]
 
 PREFIX = '/camera/camera'
@@ -93,9 +101,13 @@ def _setup(context):
         # infra pair is hardware-synchronised; colour/depth alignment can drift a frame
         'sync_slop': 0.005 if mode.camera == 'stereo' else 0.035,
     }
-    actions = [slam_node(sensor, cfg['settings_file'] or f'd435i_{sensor}.yaml', remaps,
-                         overrides=overrides, use_viewer=cfg['use_viewer'])]
-    if cfg['start_camera'].lower() == 'true':
+    bag = cfg['bag']
+    slam = slam_node(sensor, cfg['settings_file'] or f'd435i_{sensor}.yaml', remaps,
+                     overrides=overrides, use_viewer=cfg['use_viewer'], use_sim_time=bool(bag))
+    actions = [slam]
+    if bag:
+        actions += bag_playback(slam, bag, cfg['bag_rate'])
+    elif cfg['start_camera'].lower() == 'true':
         actions.append(Node(
             package='realsense2_camera',
             executable='realsense2_camera_node',
@@ -106,8 +118,27 @@ def _setup(context):
                                       cfg['initial_reset'].lower() == 'true')],
         ))
     if cfg['rviz'].lower() == 'true':
-        actions.append(rviz_node())
+        actions.append(rviz_node(use_sim_time=bool(bag)))
     return actions
+
+
+def bag_playback(slam, bag, rate):
+    """Play the bag once the slam node reports ready, so no frames go to a loading node."""
+    play = ExecuteProcess(cmd=['ros2', 'bag', 'play', bag, '--clock', '--rate', rate],
+                          output='screen', name='bag_play')
+    started = []
+
+    def on_output(event):
+        if not started and b'ready: sensor' in event.text:
+            started.append(True)
+            return [LogInfo(msg=f'playing {bag}'), play]
+        return None
+
+    done = LogInfo(msg='bag finished; SLAM keeps running. Save with the ~/save_trajectory '
+                       'service, then stop with Ctrl+C.')
+    return [RegisterEventHandler(OnProcessIO(target_action=slam, on_stdout=on_output,
+                                             on_stderr=on_output)),
+            RegisterEventHandler(OnProcessExit(target_action=play, on_exit=[done]))]
 
 
 def generate_launch_description():
